@@ -1,0 +1,474 @@
+#!/usr/bin/env bash
+# Armstrap — Retroid Pocket 5 / ARM 리눅스용 로블록스 부트스트래퍼 (Bloxstrap 스타일)
+# SoberArm 로더 빌드 · APK 관리 · 성능 튜닝 · FastFlags · 바로가기를 한 번에.
+set -euo pipefail
+
+VERSION="0.1.0"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SRC_DIR="$(dirname "$SELF")"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}/armstrap"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/armstrap"
+BIN="$DATA/bin/soberarm"
+GAME="$DATA/roblox"            # lib/, assets/, version
+APPDATA="$DATA/appdata"        # 안드로이드 앱 files 디렉터리 역할
+FFLAGS="$CONF/fflags.json"
+SETTINGS="$CONF/settings"
+TUNE=/usr/local/lib/armstrap/tune.sh
+PKG=com.roblox.client
+APKEEP="$DATA/bin/apkeep"
+CERT_PIN="$CONF/roblox_cert.sha256"
+# 로블록스 공식 서명 인증서 SHA-256 (Google Play 원본과 APKPure 사본이 일치하는 것으로 확인)
+ROBLOX_CERT=2BEBD189E8D3106401347056C93D045B61E20E22D0C3CBED85474AEB00A3D12A
+DISPENSER=https://auroraoss.com/api/auth/
+GP_TOKEN="$CONF/gplay_token"
+
+c_ok=$'\e[32m'; c_warn=$'\e[33m'; c_err=$'\e[31m'; c_b=$'\e[1m'; c_0=$'\e[0m'
+ok()   { echo "${c_ok}✔${c_0} $*"; }
+warn() { echo "${c_warn}!${c_0} $*"; }
+die()  { echo "${c_err}✘ $*${c_0}" >&2; exit 1; }
+step() { echo; echo "${c_b}▶ $*${c_0}"; }
+
+# ---------------- 설정 ----------------
+defaults() {
+  cat <<'EOF'
+# Armstrap 설정 (armstrap config 로 편집)
+TUNE_SYSTEM=1          # 실행 중 CPU/GPU/DDR performance, THP, swappiness
+PIN_BIG_CORES=1        # SD865 big+prime 코어(4-7)에 고정
+CORES="4-7"
+RAISE_PRIORITY=1       # 스레드 nice -10
+SHADER_CACHE=2G
+LOG=0                  # 1이면 안드로이드 INFO/DEBUG 로그 출력
+AUTO_UPDATE=1          # 실행 전에 최신 로블록스 APK 자동 확인/설치
+UPDATE_CHECK_HOURS=24  # 확인 간격(시간)
+GP_EMAIL=""            # Google Play 계정 (토큰은 armstrap gplay-login 으로 별도 저장)
+GP_DEVICE=px_9a        # Play 기기 프로필 (arm64)
+EOF
+}
+load_settings() {
+  mkdir -p "$CONF"
+  [ -f "$SETTINGS" ] || defaults > "$SETTINGS"
+  eval "$(defaults)"      # 새 버전에서 추가된 키 기본값
+  # shellcheck disable=SC1090
+  . "$SETTINGS"
+  [ -f "$FFLAGS" ] || echo '{}' > "$FFLAGS"
+}
+
+# ---------------- FastFlags ----------------
+preset_json() {
+  case "$1" in
+    fps)       echo '{"DFIntTaskSchedulerTargetFps":9999,"FFlagTaskSchedulerLimitTargetFpsTo2402":false}' ;;
+    fps60)     echo '{"DFIntTaskSchedulerTargetFps":60}' ;;
+    potato)    echo '{"DFIntDebugFRMQualityLevelOverride":1,"FIntRenderShadowIntensity":0,"FFlagDisablePostFx":true,"DFFlagTextureQualityOverrideEnabled":true,"DFIntTextureQualityOverride":0,"FIntDebugForceMSAASamples":0,"FIntTerrainArraySliceSize":4}' ;;
+    balanced)  echo '{"DFIntDebugFRMQualityLevelOverride":5,"FIntDebugForceMSAASamples":1,"FFlagDisablePostFx":true}' ;;
+    vulkan)    echo '{"FFlagDebugGraphicsPreferVulkan":true,"FFlagDebugGraphicsDisableOpenGL":true}' ;;
+    gles)      echo '{"FFlagDebugGraphicsPreferOpenGL":true}' ;;
+    nolight)   echo '{"FFlagDebugForceFutureIsBrightPhase2":false,"DFFlagDebugRenderForceTechnologyVoxel":true}' ;;
+    *) return 1 ;;
+  esac
+}
+PRESETS="fps fps60 potato balanced vulkan gles nolight"
+
+write_client_settings() {
+  # 안드로이드 로블록스와 같은 위치 구조로 기록
+  local d="$APPDATA/files/exe/ClientSettings"
+  mkdir -p "$d"
+  jq -S . "$FFLAGS" > "$d/ClientAppSettings.json"
+}
+
+cmd_fflags() {
+  load_settings
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    list) jq -S . "$FFLAGS" ;;
+    set)
+      [ $# -eq 2 ] || die "사용: armstrap fflags set <이름> <값>"
+      local v="$2"
+      # 숫자/불리언은 그대로, 나머지는 문자열
+      if [[ "$v" =~ ^-?[0-9]+$ || "$v" == true || "$v" == false ]]; then
+        jq --arg k "$1" --argjson v "$v" '.[$k]=$v' "$FFLAGS" > "$FFLAGS.tmp"
+      else
+        jq --arg k "$1" --arg v "$v" '.[$k]=$v' "$FFLAGS" > "$FFLAGS.tmp"
+      fi
+      mv "$FFLAGS.tmp" "$FFLAGS"; ok "$1 = $v" ;;
+    unset) jq --arg k "${1:?이름}" 'del(.[$k])' "$FFLAGS" > "$FFLAGS.tmp" && mv "$FFLAGS.tmp" "$FFLAGS"; ok "삭제: $1" ;;
+    preset)
+      local p="${1:-}"
+      local js; js="$(preset_json "$p")" || die "프리셋: $PRESETS"
+      jq --argjson p "$js" '. + $p' "$FFLAGS" > "$FFLAGS.tmp" && mv "$FFLAGS.tmp" "$FFLAGS"
+      ok "프리셋 적용: $p" ;;
+    reset) echo '{}' > "$FFLAGS"; ok "FastFlags 초기화" ;;
+    import) jq -e 'type=="object"' "${1:?파일}" >/dev/null || die "JSON 객체 아님"
+            jq -s '.[0] + .[1]' "$FFLAGS" "$1" > "$FFLAGS.tmp" && mv "$FFLAGS.tmp" "$FFLAGS"; ok "가져옴: $1" ;;
+    *) die "사용: armstrap fflags list|set|unset|preset <$PRESETS>|reset|import <json>" ;;
+  esac
+  write_client_settings
+}
+
+# ---------------- 설치 ----------------
+need_pkgs() {
+  local missing=()
+  for p in build-essential cmake unzip jq curl python3 libmimalloc-dev; do
+    dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    step "패키지 설치: ${missing[*]}"
+    sudo apt-get update -qq
+    sudo apt-get install -y "${missing[@]}" || sudo apt-get install -y "${missing[@]/libmimalloc-dev/}"
+  fi
+}
+
+build_loader() {
+  step "SoberArm 빌드 (Release, LTO, cortex-a77)"
+  local b="$DATA/build"
+  cmake -S "$SRC_DIR" -B "$b" -DCMAKE_BUILD_TYPE=Release >/dev/null
+  cmake --build "$b" -j"$(nproc)" >/dev/null
+  mkdir -p "$DATA/bin"
+  install -m755 "$b/soberarm" "$BIN"
+  ok "빌드 완료 → $BIN"
+}
+
+install_tune() {
+  step "성능 튜닝 헬퍼 설치 (sudo)"
+  sudo install -D -o root -g root -m755 "$SRC_DIR/scripts/tune.sh" "$TUNE"
+  # 이 헬퍼 하나만 비밀번호 없이 허용 (root 소유 경로라 사용자가 바꿔치기 불가)
+  echo "$USER ALL=(root) NOPASSWD: $TUNE" | sudo tee /etc/sudoers.d/armstrap >/dev/null
+  sudo chmod 440 /etc/sudoers.d/armstrap
+  sudo visudo -cf /etc/sudoers.d/armstrap >/dev/null || { sudo rm -f /etc/sudoers.d/armstrap; die "sudoers 검증 실패"; }
+  ok "tune.sh 설치됨"
+}
+
+install_shortcut() {
+  local apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  mkdir -p "$apps" "$HOME/.local/bin"
+  ln -sf "$SELF" "$HOME/.local/bin/armstrap"
+  cat > "$apps/armstrap.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Roblox (Armstrap)
+Comment=Roblox on ARM Linux
+Exec=$SELF launch %u
+Terminal=false
+Categories=Game;
+MimeType=x-scheme-handler/roblox;x-scheme-handler/roblox-player;
+EOF
+  cat > "$apps/armstrap-menu.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Armstrap 설정
+Exec=$SELF menu
+Terminal=true
+Categories=Settings;Game;
+EOF
+  command -v update-desktop-database >/dev/null && update-desktop-database "$apps" 2>/dev/null || true
+  command -v xdg-mime >/dev/null && xdg-mime default armstrap.desktop x-scheme-handler/roblox-player 2>/dev/null || true
+  ok "앱 메뉴 바로가기 + roblox:// 링크 등록"
+}
+
+# APK 파일(들) 설치. 인자: .apk 여러 개 (split) 또는 .xapk/.apks 하나
+cmd_apk() {
+  [ $# -ge 1 ] || die "사용: armstrap apk <roblox.apk|.apks|.xapk> [split.apk ...]"
+  load_settings
+  local tmp="$DATA/apk-tmp"; rm -rf "$tmp" "$GAME.new"; mkdir -p "$tmp/in" "$tmp/x"
+  local apks=() f
+  for f in "$@"; do
+    [ -f "$f" ] || die "파일 없음: $f"
+    if unzip -Z1 "$f" 2>/dev/null | grep -qE '\.apk$'; then   # xapk / apks 번들 (내부에 .apk 포함)
+      unzip -q -o "$f" '*.apk' 'manifest.json' -d "$tmp/in" 2>/dev/null || unzip -q -o "$f" '*.apk' -d "$tmp/in"
+    else
+      cp "$f" "$tmp/in/"
+    fi
+  done
+  while IFS= read -r f; do apks+=("$f"); done < <(find "$tmp/in" -name '*.apk' | sort)
+  [ ${#apks[@]} -gt 0 ] || die "APK가 없음"
+  step "APK 적용: ${#apks[@]}개 ($(for a in "${apks[@]}"; do basename "$a"; done | tr '\n' ' '))"
+
+  # 같은 버전인지: 각 APK 해시를 합친 해시
+  local sha; sha="$(for a in "${apks[@]}"; do sha256sum "$a" | cut -d' ' -f1; done | sha256sum | cut -c1-16)"
+  if [ -f "$GAME/version" ] && [ "$(cut -d' ' -f1 "$GAME/version")" = "$sha" ]; then
+    ok "이미 같은 버전"; rm -rf "$tmp"; return 0
+  fi
+
+  local a; for a in "${apks[@]}"; do verify_cert "$a" || { rm -rf "$tmp"; die "서명 검증 실패: $(basename "$a") → 설치 중단"; }; done
+  for a in "${apks[@]}"; do unzip -qq -o "$a" -x 'META-INF/*' -d "$tmp/x" 2>/dev/null || [ $? -eq 11 ]; done
+  [ -d "$tmp/x/lib/arm64-v8a" ] || { rm -rf "$tmp"; die "arm64-v8a 라이브러리가 없음 (32비트 전용 APK)"; }
+
+  local vname="${APK_VERSION_NAME:-}"
+  [ -z "$vname" ] && [ -f "$tmp/in/manifest.json" ] && vname="$(jq -r '.version_name // empty' "$tmp/in/manifest.json")"
+  mkdir -p "$GAME.new/lib"
+  cp "$tmp"/x/lib/arm64-v8a/*.so "$GAME.new/lib/"
+  [ -d "$tmp/x/assets" ] && cp -r "$tmp/x/assets" "$GAME.new/assets"
+  echo "$sha $(date +%F) ${vname:-unknown}" > "$GAME.new/version"
+  rm -rf "$GAME.old"; [ -d "$GAME" ] && mv "$GAME" "$GAME.old"   # 롤백용 1개 보관
+  mv "$GAME.new" "$GAME"; rm -rf "$tmp"
+  ok "설치됨: 로블록스 ${vname:-?} / 라이브러리 $(ls "$GAME/lib" | wc -l)개"
+}
+
+cmd_install() {
+  [ "$(uname -m)" = aarch64 ] || die "aarch64 전용 (현재 $(uname -m))"
+  echo "${c_b}Armstrap $VERSION 설치${c_0}"
+  load_settings
+  need_pkgs
+  build_loader
+  install_tune
+  install_shortcut
+  write_client_settings
+  if [ -n "${1:-}" ]; then cmd_apk "$1"
+  else cmd_fetch || warn "자동 다운로드 실패 → armstrap apk <파일> 로 수동 설치"; fi
+  echo; ok "완료! 실행: armstrap launch  /  설정: armstrap menu"
+}
+
+cmd_rollback() {
+  [ -d "$GAME.old" ] || die "롤백할 이전 버전 없음"
+  mv "$GAME" "$GAME.tmp"; mv "$GAME.old" "$GAME"; mv "$GAME.tmp" "$GAME.old"
+  ok "이전 버전으로 되돌림: $(cat "$GAME/version")"
+}
+
+cmd_update() {
+  step "Armstrap/SoberArm 업데이트"
+  if [ -d "$SRC_DIR/.git" ] && git -C "$SRC_DIR" remote | grep -q .; then git -C "$SRC_DIR" pull --ff-only; fi
+  build_loader
+  install_tune
+}
+
+# ---------------- 서명 인증서 고정 ----------------
+# v2/v3 서명 블록에서 인증서를 직접 읽음 (scripts/apk_cert.py). 첫 설치 때 고정, 이후 불일치면 거부.
+verify_cert() {
+  local fp; fp="$(python3 "$SRC_DIR/scripts/apk_cert.py" "$1" 2>/dev/null || true)"
+  [ -n "$fp" ] || { echo "${c_err}서명 없음/파싱 실패: $(basename "$1")${c_0}"; return 1; }
+  local pin="$ROBLOX_CERT"; [ -s "$CERT_PIN" ] && pin="$(cat "$CERT_PIN")"   # 사용자 지정 고정값이 있으면 우선
+  if [ "$fp" != "$pin" ]; then
+    echo "${c_err}서명 인증서 불일치! 로블록스 공식 APK가 아님${c_0}"
+    echo "  공식: $pin"; echo "  이번: $fp"
+    return 1
+  fi
+}
+
+# ---------------- 최신 APK 자동 다운로드 (Google Play 공식) ----------------
+ensure_apkeep() {
+  [ -x "$APKEEP" ] && return
+  step "apkeep 설치 (EFF, APK 다운로더)"
+  mkdir -p "$DATA/bin"
+  local url="https://github.com/EFForg/apkeep/releases/latest/download/apkeep-aarch64-unknown-linux-gnu"
+  if curl -fsSL --retry 3 -o "$APKEEP.tmp" "$url" && head -c4 "$APKEEP.tmp" | grep -q ELF; then
+    chmod +x "$APKEEP.tmp"; mv "$APKEEP.tmp" "$APKEEP"
+  else
+    rm -f "$APKEEP.tmp"
+    warn "바이너리 다운로드 실패 → cargo로 빌드"
+    command -v cargo >/dev/null || sudo apt-get install -y cargo
+    cargo install --root "$DATA" apkeep
+  fi
+  ok "apkeep: $("$APKEEP" --version 2>/dev/null || echo 설치됨)"
+}
+
+# Google Play 토큰: 직접 로그인한 계정이 있으면 그걸, 없으면 Aurora Store 익명 디스펜서
+gp_auth_args() {
+  if [ -s "$GP_TOKEN" ] && [ -n "$GP_EMAIL" ]; then
+    printf '%s
+' -e "$GP_EMAIL" -t "$(cat "$GP_TOKEN")"; return 0
+  fi
+  local j em at
+  j="$(curl -fsS -m 20 -A "Armstrap/$VERSION" "$DISPENSER")" || return 1
+  em="$(echo "$j" | jq -r '.email // empty')"; at="$(echo "$j" | jq -r '.auth // .authToken // empty')"
+  [ -n "$em" ] && [ -n "$at" ] || return 1
+  printf '%s
+' -e "$em" --auth-token "$at" --accept-tos
+}
+
+cmd_fetch() {
+  load_settings
+  ensure_apkeep
+  step "Google Play에서 최신 로블록스 받는 중 ($([ -s "$GP_TOKEN" ] && echo "계정 $GP_EMAIL" || echo "익명"))"
+  local dl="$DATA/download" try auth=()
+  for try in 1 2 3; do
+    rm -rf "$dl"; mkdir -p "$dl"
+    auth=(); while IFS= read -r l; do auth+=("$l"); done < <(gp_auth_args || true)
+    if [ ${#auth[@]} -eq 0 ]; then warn "익명 토큰 받기 실패 ($try/3)"; sleep $((try * 3)); continue; fi
+    if "$APKEEP" -a "$PKG" -d google-play "${auth[@]}" -o "device=$GP_DEVICE,split_apk=true" "$dl" >/dev/null 2>&1        && [ -n "$(find "$dl" -name '*.apk' -print -quit)" ]; then
+      break
+    fi
+    warn "다운로드 실패 ($try/3), 새 토큰으로 재시도"; sleep $((try * 3))
+    [ $try = 3 ] && { rm -rf "$dl"; return 1; }
+  done
+  [ -n "$(find "$dl" -name '*.apk' -print -quit 2>/dev/null)" ] || { rm -rf "$dl"; return 1; }
+  local files=(); while IFS= read -r f; do files+=("$f"); done < <(find "$dl" -type f -name '*.apk')
+  cmd_apk "${files[@]}"
+  rm -rf "$dl"
+  date +%s > "$DATA/.last_check"
+}
+
+auto_update() {
+  [ "$AUTO_UPDATE" = 1 ] || return 0
+  local last=0; [ -f "$DATA/.last_check" ] && last="$(cat "$DATA/.last_check")"
+  if [ $(( $(date +%s) - last )) -lt $(( UPDATE_CHECK_HOURS * 3600 )) ] && [ -d "$GAME/lib" ]; then return 0; fi
+  # 업데이트 실패해도 기존 버전이 있으면 그대로 실행
+  if ! ( cmd_fetch ); then
+    [ -d "$GAME/lib" ] && warn "업데이트 실패 → 기존 버전으로 실행" || die "로블록스 다운로드 실패"
+  fi
+}
+
+cmd_gplay_login() {
+  load_settings
+  cat <<EOF
+${c_b}Google Play 계정 연결${c_0} (선택 — 안 해도 익명으로 자동 다운로드됨. 익명이 막힐 때만 사용, 부계정 권장)
+ 1) PC/폰 브라우저에서 https://accounts.google.com/EmbeddedSetup 열기
+ 2) 개발자도구(F12) > Network 탭을 켠 상태로 로그인, 약관 동의
+ 3) 마지막 accounts.google.com 요청 > Cookies > oauth_token 값 복사 (oauth2_4/ 로 시작)
+ → 1회용 토큰을 장기 AAS 토큰으로 바꿔 저장해요. 비밀번호/oauth_token은 저장 안 해요.
+EOF
+  ensure_apkeep
+  local em ot
+  read -r -p "구글 이메일: " em
+  read -r -s -p "oauth_token: " ot; echo
+  local out; out="$("$APKEEP" -e "$em" --oauth-token "$ot" 2>&1)" || die "토큰 교환 실패: $out"
+  local aas; aas="$(echo "$out" | grep -oE 'aas_et/[A-Za-z0-9_=./+-]+' | head -1)"
+  [ -n "$aas" ] || die "AAS 토큰을 못 찾음: $out"
+  ( umask 077; echo "$aas" > "$GP_TOKEN" )
+  sed -i "s|^GP_EMAIL=.*|GP_EMAIL=\"$em\"|" "$SETTINGS"
+  ok "Google Play 연결됨 (토큰: $GP_TOKEN, 권한 600)"
+}
+
+# ---------------- 실행 ----------------
+cmd_launch() {
+  load_settings
+  [ -x "$BIN" ] || die "설치 안 됨 → armstrap install"
+  auto_update
+  [ -d "$GAME/lib" ] || die "APK 없음 → armstrap fetch 또는 armstrap apk <파일>"
+  write_client_settings
+  local uri="${1:-}"   # roblox:// 딥링크 (게임 바로 참가용, 추후 JNI Intent로 전달)
+
+  TUNED=0
+  if [ "$TUNE_SYSTEM" = 1 ] && sudo -n "$TUNE" on 2>/dev/null; then TUNED=1; fi
+  trap '[ "$TUNED" = 1 ] && sudo -n "$TUNE" off 2>/dev/null; true' EXIT INT TERM
+
+  export MESA_SHADER_CACHE_MAX_SIZE="$SHADER_CACHE"
+  export MESA_SHADER_CACHE_DIR="$DATA/shadercache"
+  export vblank_mode=0 MESA_NO_ERROR=1
+  export MIMALLOC_ALLOW_LARGE_OS_PAGES=1 MIMALLOC_PURGE_DELAY=100
+  export SOBERARM_DATA="$APPDATA" SOBERARM_ASSETS="$GAME/assets" SOBERARM_URI="$uri"
+  [ "$LOG" = 1 ] && export SOBERARM_LOG=1
+
+  local cmd=("$BIN" "$GAME/lib")
+  [ "$PIN_BIG_CORES" = 1 ] && command -v taskset >/dev/null && cmd=(taskset -c "$CORES" "${cmd[@]}")
+
+  mkdir -p "$DATA/logs"
+  local log="$DATA/logs/$(date +%Y%m%d-%H%M%S).log"
+  ( cd "$DATA" && exec "${cmd[@]}" ) > >(tee "$log") 2>&1 &
+  local pid=$!
+  if [ "$RAISE_PRIORITY" = 1 ] && [ "$TUNED" = 1 ]; then
+    # 스레드가 생기는 초반에 여러 번 올려줌
+    for _ in 1 2 3 4 5; do sleep 1; kill -0 $pid 2>/dev/null || break; sudo -n "$TUNE" renice "$pid" 2>/dev/null || true; done
+  fi
+  wait $pid || true
+  ls -1t "$DATA/logs" | tail -n +11 | while read -r f; do rm -f "$DATA/logs/$f"; done  # 로그 10개만 유지
+}
+
+# ---------------- 진단 ----------------
+cmd_doctor() {
+  load_settings
+  echo "${c_b}Armstrap $VERSION 진단${c_0}"
+  echo "기기:   $(tr -d '\0' < /proc/device-tree/model 2>/dev/null || echo ?)"
+  echo "커널:   $(uname -r) ($(uname -m))"
+  echo "CPU:    $(nproc)코어, 거버너 $(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_governor 2>/dev/null || echo ?)"
+  command -v vulkaninfo >/dev/null && echo "Vulkan: $(vulkaninfo --summary 2>/dev/null | grep -m1 deviceName | cut -d= -f2)"
+  command -v glxinfo >/dev/null && echo "GL:     $(glxinfo -B 2>/dev/null | grep -m1 'renderer string' | cut -d: -f2)"
+  echo "THP:    $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)"
+  [ -x "$BIN" ] && ok "로더 $BIN" || warn "로더 없음"
+  [ -f "$TUNE" ] && sudo -n -l "$TUNE" >/dev/null 2>&1 && ok "튜닝 헬퍼" || warn "튜닝 헬퍼 없음/권한 없음"
+  [ -f "$GAME/version" ] && ok "로블록스 $(cat "$GAME/version")" || warn "APK 없음"
+  echo "FastFlags: $(jq length "$FFLAGS")개"
+  echo "다운로드: Google Play $([ -s "$GP_TOKEN" ] && echo "(계정 $GP_EMAIL)" || echo "(익명)"), 자동 업데이트 $([ "$AUTO_UPDATE" = 1 ] && echo ON || echo OFF)"
+  echo "서명 고정: $([ -s "$CERT_PIN" ] && cut -c1-16 "$CERT_PIN" || echo "${ROBLOX_CERT:0:16}")… (로블록스 공식)"
+}
+
+cmd_uninstall() {
+  sudo rm -f "$TUNE" /etc/sudoers.d/armstrap
+  rm -f "${XDG_DATA_HOME:-$HOME/.local/share}"/applications/armstrap*.desktop "$HOME/.local/bin/armstrap"
+  read -r -p "게임 데이터/설정($DATA, $CONF)도 지울까요? [y/N] " a
+  [ "$a" = y ] && rm -rf "$DATA" "$CONF"
+  ok "제거됨"
+}
+
+# ---------------- 메뉴 (Bloxstrap 설정창 역할) ----------------
+toggle() { # $1=키
+  local cur; cur="$(grep -E "^$1=" "$SETTINGS" | cut -d= -f2 | cut -d' ' -f1)"
+  local nv=$([ "$cur" = 1 ] && echo 0 || echo 1)
+  sed -i "s/^$1=[^ ]*/$1=$nv/" "$SETTINGS"
+}
+cmd_menu() {
+  load_settings
+  command -v whiptail >/dev/null || { sudo apt-get install -y whiptail >/dev/null; }
+  while true; do
+    . "$SETTINGS"
+    local c
+    c=$(whiptail --title "Armstrap $VERSION" --menu "로블록스: $(cat "$GAME/version" 2>/dev/null | cut -d' ' -f1,2 || echo 미설치)" 22 64 12 \
+      launch   "▶ 로블록스 실행" \
+      fetch    "최신 로블록스 받기" \
+      auto     "자동 업데이트      [$([ "$AUTO_UPDATE" = 1 ] && echo ON || echo OFF)]" \
+      apk      "APK 파일로 설치" \
+      preset   "FastFlags 프리셋" \
+      fflag    "FastFlag 직접 추가" \
+      fflist   "FastFlags 보기 / 초기화" \
+      tune     "시스템 튜닝        [$([ "$TUNE_SYSTEM" = 1 ] && echo ON || echo OFF)]" \
+      pin      "big 코어 고정      [$([ "$PIN_BIG_CORES" = 1 ] && echo ON || echo OFF)]" \
+      prio     "우선순위 상향      [$([ "$RAISE_PRIORITY" = 1 ] && echo ON || echo OFF)]" \
+      log      "상세 로그          [$([ "$LOG" = 1 ] && echo ON || echo OFF)]" \
+      rollback "이전 버전으로 롤백" \
+      doctor   "진단" \
+      quit     "종료" 3>&1 1>&2 2>&3) || break
+    case "$c" in
+      launch) cmd_launch; read -r -p "엔터로 메뉴 복귀" _ ;;
+      apk) local f; f=$(whiptail --inputbox "APK 경로" 8 64 "$HOME/" 3>&1 1>&2 2>&3) && { cmd_apk "$f"; read -r -p "엔터" _; } ;;
+      preset)
+        local args=() p; for p in $PRESETS; do args+=("$p" "" OFF); done
+        local sel; sel=$(whiptail --checklist "프리셋 (스페이스로 선택)" 18 50 8 "${args[@]}" 3>&1 1>&2 2>&3) || continue
+        for p in $sel; do cmd_fflags preset "$(echo "$p" | tr -d '"')" >/dev/null; done ;;
+      fflag)
+        local k v; k=$(whiptail --inputbox "FastFlag 이름" 8 64 3>&1 1>&2 2>&3) || continue
+        v=$(whiptail --inputbox "값 ($k)" 8 64 3>&1 1>&2 2>&3) || continue
+        cmd_fflags set "$k" "$v" >/dev/null ;;
+      fflist)
+        whiptail --scrolltext --title FastFlags --yesno "$(jq -S . "$FFLAGS")\n\n전부 초기화할까요?" 22 70 --defaultno && cmd_fflags reset >/dev/null ;;
+      fetch) cmd_fetch || true; read -r -p "엔터" _ ;;
+      auto) toggle AUTO_UPDATE ;;
+      tune) toggle TUNE_SYSTEM ;; pin) toggle PIN_BIG_CORES ;; prio) toggle RAISE_PRIORITY ;; log) toggle LOG ;;
+      rollback) cmd_rollback; read -r -p "엔터" _ ;;
+      doctor) cmd_doctor; read -r -p "엔터" _ ;;
+      quit) break ;;
+    esac
+  done
+}
+
+usage() {
+  cat <<EOF
+${c_b}Armstrap $VERSION${c_0} — ARM 리눅스용 로블록스 부트스트래퍼
+
+  armstrap install [apk]     의존성 설치 + 빌드 + 튜닝 헬퍼 + 바로가기 (+APK)
+  armstrap fetch             최신 로블록스 자동 다운로드 (로그인 불필요, 공식 서명 검증)
+  armstrap gplay-login       (선택) 내 Google 계정 사용 — 익명 다운로드가 막힐 때만
+  armstrap apk <파일>        로블록스 APK(.apk/.apks/.xapk) 수동 설치
+  armstrap launch [uri]      최적화 적용해서 실행
+  armstrap menu              설정 메뉴 (Bloxstrap 설정창)
+  armstrap fflags ...        list | set <k> <v> | unset <k> | preset <이름> | reset | import <json>
+                             프리셋: $PRESETS
+  armstrap rollback          이전 APK 버전으로
+  armstrap update            로더 다시 빌드
+  armstrap doctor            진단
+  armstrap uninstall
+EOF
+}
+
+case "${1:-}" in
+  install) shift; cmd_install "$@" ;;
+  apk) shift; cmd_apk "$@" ;;
+  fetch) shift; cmd_fetch "$@" ;;
+  gplay-login) cmd_gplay_login ;;
+  launch) shift; cmd_launch "$@" ;;
+  menu) cmd_menu ;;
+  fflags) shift; cmd_fflags "$@" ;;
+  rollback) cmd_rollback ;;
+  update) cmd_update ;;
+  doctor) cmd_doctor ;;
+  uninstall) cmd_uninstall ;;
+  -v|--version) echo "$VERSION" ;;
+  *) usage ;;
+esac
