@@ -165,7 +165,7 @@ static int b_mutexattr_noop(long *a, int v) { (void)a; (void)v; return 0; }
 static int b_mutexattr_getpshared(const long *a, int *v) { (void)a; *v = 0; return 0; }
 
 /* bionic pthread_cond_t = 48B. 시퀀스 카운터 기반 */
-typedef struct { uint32_t seq; uint32_t waiters; } fcond;
+typedef struct { uint32_t seq; uint32_t waiters; uint32_t clock_mono; } fcond; /* 0이면 REALTIME (정적 초기화 호환) */
 
 static int cond_wait_impl(fcond *c, fmutex *m, const struct timespec *abs, int realtime) {
     uint32_t seq = __atomic_load_n(&c->seq, __ATOMIC_RELAXED);
@@ -188,10 +188,18 @@ static int cond_wait_impl(fcond *c, fmutex *m, const struct timespec *abs, int r
     if (recursive) { m->owner = my_tid(); m->count = saved; }
     return err;
 }
-static int b_cond_init(void *p, const void *attr) { (void)attr; memset(p, 0, 48); return 0; }
+static int b_cond_init(void *p, const long *attr) {
+    memset(p, 0, 48);
+    if (attr && (*attr & 1)) ((fcond *)p)->clock_mono = 1;   /* condattr 비트0 = MONOTONIC */
+    return 0;
+}
+static int b_condattr_init(long *a) { *a = 0; return 0; }
+static int b_condattr_destroy(long *a) { (void)a; return 0; }
+static int b_condattr_setclock(long *a, clockid_t c) { *a = (*a & ~1L) | (c == CLOCK_MONOTONIC); return 0; }
+static int b_condattr_getclock(const long *a, clockid_t *c) { *c = (*a & 1) ? CLOCK_MONOTONIC : CLOCK_REALTIME; return 0; }
 static int b_cond_destroy(void *p) { (void)p; return 0; }
 static int b_cond_wait(void *c, void *m) { return cond_wait_impl(c, m, NULL, 0); }
-static int b_cond_timedwait(void *c, void *m, const struct timespec *t) { return cond_wait_impl(c, m, t, 1); }
+static int b_cond_timedwait(void *c, void *m, const struct timespec *t) { return cond_wait_impl(c, m, t, !((fcond *)c)->clock_mono); }
 static int b_cond_timedwait_mono(void *c, void *m, const struct timespec *t) { return cond_wait_impl(c, m, t, 0); }
 static int b_cond_clockwait(void *c, void *m, clockid_t clk, const struct timespec *t) {
     return cond_wait_impl(c, m, t, clk == CLOCK_REALTIME);
@@ -303,6 +311,153 @@ static long b_sysconf(int name) {
     return -1;
 }
 
+
+/* ======================================================================
+ * 구조체 크기/배치가 bionic과 glibc에서 다른 API들 (스택 손상 원인)
+ * ====================================================================== */
+#include <netdb.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+
+/* ---- sigset_t: bionic 8B / glibc 128B ---- */
+typedef unsigned long bsigset;
+static void b2g_set(const bsigset *b, sigset_t *g) {
+    sigemptyset(g);
+    for (int i = 1; i <= 64; i++) if (*b & (1UL << (i - 1))) sigaddset(g, i);
+}
+static void g2b_set(const sigset_t *g, bsigset *b) {
+    *b = 0;
+    for (int i = 1; i <= 64; i++) if (sigismember(g, i) == 1) *b |= 1UL << (i - 1);
+}
+static int b_sigemptyset(bsigset *s) { *s = 0; return 0; }
+static int b_sigfillset(bsigset *s) { *s = ~0UL; return 0; }
+static int b_sigaddset(bsigset *s, int n) { if (n < 1 || n > 64) { errno = EINVAL; return -1; } *s |= 1UL << (n - 1); return 0; }
+static int b_sigdelset(bsigset *s, int n) { if (n < 1 || n > 64) { errno = EINVAL; return -1; } *s &= ~(1UL << (n - 1)); return 0; }
+static int b_sigismember(const bsigset *s, int n) { if (n < 1 || n > 64) { errno = EINVAL; return -1; } return (*s >> (n - 1)) & 1; }
+static int b_pthread_sigmask(int how, const bsigset *set, bsigset *old) {
+    sigset_t gs, go;
+    if (set) b2g_set(set, &gs);
+    int r = pthread_sigmask(how, set ? &gs : NULL, old ? &go : NULL);
+    if (!r && old) g2b_set(&go, old);
+    return r;
+}
+static int b_sigprocmask(int how, const bsigset *set, bsigset *old) {
+    int r = b_pthread_sigmask(how, set, old);
+    if (r) { errno = r; return -1; }
+    return 0;
+}
+
+/* ---- struct sigaction: bionic LP64 = {int flags; handler; sigset(8); restorer} ---- */
+typedef struct { int sa_flags; void *handler; bsigset sa_mask; void (*restorer)(void); } bsigaction;
+static int b_sigaction(int sig, const bsigaction *ba, bsigaction *bo) {
+    struct sigaction ga, go;
+    if (ba) {
+        memset(&ga, 0, sizeof ga);
+        ga.sa_handler = (void (*)(int))ba->handler;
+        ga.sa_flags = ba->sa_flags & ~0x04000000;   /* SA_RESTORER는 glibc가 직접 넣음 */
+        b2g_set(&ba->sa_mask, &ga.sa_mask);
+    }
+    int r = sigaction(sig, ba ? &ga : NULL, bo ? &go : NULL);
+    if (!r && bo) {
+        memset(bo, 0, sizeof *bo);
+        bo->handler = (void *)go.sa_handler;
+        bo->sa_flags = go.sa_flags;
+        g2b_set(&go.sa_mask, &bo->sa_mask);
+    }
+    return r;
+}
+
+/* ---- sem_t: bionic 4B → 같은 4B 안에서 futex 세마포어 ---- */
+static int b_sem_init(uint32_t *s, int pshared, unsigned v) { (void)pshared; *s = v; return 0; }
+static int b_sem_destroy(uint32_t *s) { (void)s; return 0; }
+static int b_sem_post(uint32_t *s) {
+    __atomic_fetch_add(s, 1, __ATOMIC_RELEASE);
+    futex(s, FUTEX_WAKE_PRIVATE, 1, NULL, 0);
+    return 0;
+}
+static int b_sem_trywait(uint32_t *s) {
+    uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
+    while (v > 0)
+        if (__atomic_compare_exchange_n(s, &v, v - 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+    errno = EAGAIN; return -1;
+}
+static int sem_wait_impl(uint32_t *s, const struct timespec *abs) {
+    for (;;) {
+        if (b_sem_trywait(s) == 0) return 0;
+        long r = futex(s, FUTEX_WAIT_BITSET_PRIVATE | FUTEX_CLOCK_REALTIME, 0, abs, FUTEX_BITSET_MATCH_ANY);
+        if (r == -1 && errno == ETIMEDOUT) return -1;
+        if (r == -1 && errno == EINTR) return -1;
+    }
+}
+static int b_sem_wait(uint32_t *s) { return sem_wait_impl(s, NULL); }
+static int b_sem_timedwait(uint32_t *s, const struct timespec *t) { return sem_wait_impl(s, t); }
+static int b_sem_getvalue(uint32_t *s, int *v) { *v = (int)__atomic_load_n(s, __ATOMIC_RELAXED); return 0; }
+
+/* ---- pthread_attr_t: bionic 56B ---- */
+typedef struct {
+    uint32_t flags; void *stack_base; size_t stack_size; size_t guard_size;
+    int32_t sched_policy; int32_t sched_priority; char reserved[16];
+} battr;
+_Static_assert(sizeof(battr) == 56, "bionic pthread_attr_t 크기");
+#define BATTR_DETACHED 1
+static int b_attr_init(battr *a) { memset(a, 0, sizeof *a); a->stack_size = 1024 * 1024 - 2 * 4096; /* bionic 기본값 */ a->guard_size = 4096; return 0; }
+static int b_attr_destroy(battr *a) { (void)a; return 0; }
+static int b_attr_setdetachstate(battr *a, int st) { if (st) a->flags |= BATTR_DETACHED; else a->flags &= ~BATTR_DETACHED; return 0; }
+static int b_attr_getdetachstate(const battr *a, int *st) { *st = (a->flags & BATTR_DETACHED) ? 1 : 0; return 0; }
+static int b_attr_setstacksize(battr *a, size_t sz) { if (sz < 16384) return EINVAL; a->stack_size = sz; return 0; }
+static int b_attr_getstacksize(const battr *a, size_t *sz) { *sz = a->stack_size; return 0; }
+static int b_attr_setstack(battr *a, void *base, size_t sz) { a->stack_base = base; a->stack_size = sz; return 0; }
+static int b_attr_getstack(const battr *a, void **base, size_t *sz) { *base = a->stack_base; *sz = a->stack_size; return 0; }
+static int b_attr_setguardsize(battr *a, size_t g) { a->guard_size = g; return 0; }
+static int b_attr_setschedparam(battr *a, const struct sched_param *p) { a->sched_priority = p->sched_priority; return 0; }
+static int b_attr_getschedparam(const battr *a, struct sched_param *p) { p->sched_priority = a->sched_priority; return 0; }
+static int b_attr_setschedpolicy(battr *a, int pol) { a->sched_policy = pol; return 0; }
+
+static int b_pthread_create(pthread_t *t, const battr *ba, void *(*fn)(void *), void *arg) {
+    if (!ba) return pthread_create(t, NULL, fn, arg);
+    pthread_attr_t ga;
+    pthread_attr_init(&ga);
+    pthread_attr_setdetachstate(&ga, (ba->flags & BATTR_DETACHED) ? PTHREAD_CREATE_DETACHED : PTHREAD_CREATE_JOINABLE);
+    if (ba->stack_base) pthread_attr_setstack(&ga, ba->stack_base, ba->stack_size);
+    else if (ba->stack_size >= 16384) pthread_attr_setstacksize(&ga, ba->stack_size);
+    pthread_attr_setguardsize(&ga, ba->guard_size);
+    int r = pthread_create(t, &ga, fn, arg);
+    pthread_attr_destroy(&ga);
+    return r;
+}
+
+/* glibc가 64B를 쓰면 bionic 56B 스택 슬롯 뒤의 스택 가드를 덮어씀 → 반드시 변환 */
+static int b_pthread_getattr_np(pthread_t t, battr *ba) {
+    pthread_attr_t ga;
+    int r = pthread_getattr_np(t, &ga);
+    if (r) return r;
+    memset(ba, 0, sizeof *ba);
+    int det = 0; size_t sz = 0, guard = 0; void *base = NULL;
+    pthread_attr_getdetachstate(&ga, &det);
+    pthread_attr_getstack(&ga, &base, &sz);
+    pthread_attr_getguardsize(&ga, &guard);
+    ba->flags = det == PTHREAD_CREATE_DETACHED ? BATTR_DETACHED : 0;
+    ba->stack_base = base; ba->stack_size = sz; ba->guard_size = guard;
+    pthread_attr_destroy(&ga);
+    return 0;
+}
+
+/* ---- struct addrinfo: bionic은 ai_canonname 과 ai_addr 순서가 반대 ---- */
+static void ai_swap(struct addrinfo *ai) {
+    for (; ai; ai = ai->ai_next) {
+        void *t = ai->ai_addr; ai->ai_addr = (struct sockaddr *)ai->ai_canonname; ai->ai_canonname = t;
+    }
+}
+static int b_getaddrinfo(const char *node, const char *svc, const struct addrinfo *bh, struct addrinfo **res) {
+    struct addrinfo h, *hp = NULL;
+    if (bh) { h = *bh; h.ai_next = NULL; ai_swap(&h); hp = &h; }
+    int r = getaddrinfo(node, svc, hp, res);
+    if (r == 0) ai_swap(*res);
+    return r;
+}
+static void b_freeaddrinfo(struct addrinfo *ai) { ai_swap(ai); freeaddrinfo(ai); }
+
 /* ---------- 기타 안드로이드 전용 ---------- */
 static void b_set_abort_message(const char *m) { fprintf(stderr, "[abort] %s\n", m ? m : ""); }
 static int b_log_buf_write(int buf, int prio, const char *tag, const char *msg) {
@@ -363,6 +518,42 @@ static shim k_shims[] = {
     {"fileno", b_fileno},
     {"setvbuf", b_setvbuf},
     {"sysconf", b_sysconf},
+    {"setjmp", _setjmp},            /* glibc setjmp는 시그널 마스크까지 저장 → bionic jmp_buf(256B) 넘침 */
+    {"sigemptyset", b_sigemptyset},
+    {"sigfillset", b_sigfillset},
+    {"sigaddset", b_sigaddset},
+    {"sigdelset", b_sigdelset},
+    {"sigismember", b_sigismember},
+    {"pthread_sigmask", b_pthread_sigmask},
+    {"sigprocmask", b_sigprocmask},
+    {"sigaction", b_sigaction},
+    {"sem_init", b_sem_init},
+    {"sem_destroy", b_sem_destroy},
+    {"sem_post", b_sem_post},
+    {"sem_wait", b_sem_wait},
+    {"sem_trywait", b_sem_trywait},
+    {"sem_timedwait", b_sem_timedwait},
+    {"sem_getvalue", b_sem_getvalue},
+    {"pthread_attr_init", b_attr_init},
+    {"pthread_attr_destroy", b_attr_destroy},
+    {"pthread_attr_setdetachstate", b_attr_setdetachstate},
+    {"pthread_attr_getdetachstate", b_attr_getdetachstate},
+    {"pthread_attr_setstacksize", b_attr_setstacksize},
+    {"pthread_attr_getstacksize", b_attr_getstacksize},
+    {"pthread_attr_setstack", b_attr_setstack},
+    {"pthread_attr_getstack", b_attr_getstack},
+    {"pthread_attr_setguardsize", b_attr_setguardsize},
+    {"pthread_attr_setschedparam", b_attr_setschedparam},
+    {"pthread_attr_getschedparam", b_attr_getschedparam},
+    {"pthread_attr_setschedpolicy", b_attr_setschedpolicy},
+    {"pthread_create", b_pthread_create},
+    {"pthread_getattr_np", b_pthread_getattr_np},
+    {"pthread_condattr_init", b_condattr_init},
+    {"pthread_condattr_destroy", b_condattr_destroy},
+    {"pthread_condattr_setclock", b_condattr_setclock},
+    {"pthread_condattr_getclock", b_condattr_getclock},
+    {"getaddrinfo", b_getaddrinfo},
+    {"freeaddrinfo", b_freeaddrinfo},
     {"android_set_abort_message", b_set_abort_message},
     {"__android_log_buf_write", b_log_buf_write},
     /* TODO: rwlock, stat 구조체, dirent, sigaction 등 */

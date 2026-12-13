@@ -22,6 +22,13 @@
   + MainGameActivity(nativeSetAssetPath, nativeAppBridgeSetInitParams, nativePreloadFlagOverrides ...)
 - 미해결 72개 = AAsset/AConfiguration/ALooper/ANativeWindow/AImage/AMediaCodec/EGL/GL 확장
 
+## 2026-12-13 (3): 간헐적 stack smashing 해결 ✅ (45/45 성공)
+- 증상: Release에서 ~45% 확률 `*** stack smashing detected ***` (ASLR 끄면 100%)
+- 원인: `pthread_getattr_np` — glibc가 64B pthread_attr_t를 bionic 56B 스택 슬롯에 써서 스택 가드 8B를 덮어씀
+- 같이 막은 ABI 차이: setjmp(→_setjmp, glibc는 마스크 저장으로 256B 초과), sigset 8B/128B,
+  sigaction 필드 순서, sem_t 4B(futex 직접 구현), pthread_attr_* 56B, condattr clock, addrinfo 필드 순서
+- 점검 완료(동일 ABI): rwlock 56B, once, key, sched_param, stack_t, stat, dirent
+
 ## 다음 (2단계)
 1. GameActivity 흉내: GameActivity_initializeNativeCode 인자 구성 (internalDataPath, assetManager, savedState, config)
 2. AAssetManager → $GAME/assets 디렉터리, AConfiguration → 고정값(1920x1080, ko_KR)
