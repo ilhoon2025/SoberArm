@@ -247,7 +247,7 @@ static int b_dladdr(const void *addr, Dl_info *info) {
 
 /* ---------- FORTIFY (_chk) : 크기 검사는 생략하고 원본 호출 ---------- */
 static size_t b_strlen_chk(const char *s, size_t n) { (void)n; return strlen(s); }
-static char *b_strchr_chk(const char *s, int c, size_t n) { (void)n; return strchr(s, c); }
+static char *b_strchr_chk(const char *s, int c, size_t n) { (void)n; return (char *)strchr(s, c); }
 static char *b_strncpy_chk2(char *d, const char *s, size_t n, size_t dl, size_t sl) {
     (void)dl; (void)sl; return strncpy(d, s, n);
 }
@@ -282,6 +282,26 @@ static size_t b_fwrite_chk(const void *p, size_t s, size_t n, void *f, size_t bl
 static int b_fflush(void *f) { return fflush(f ? fmap(f) : NULL); }
 static int b_fileno(void *f) { return fileno(fmap(f)); }
 static int b_setvbuf(void *f, char *b, int m, size_t s) { return setvbuf(fmap(f), b, m, s); }
+
+/* ---------- sysconf: bionic 상수 번호 → glibc 상수 ----------
+ * bionic(bits/sysconf.h)과 glibc는 _SC_* 번호 체계가 완전히 다름.
+ * 예) bionic _SC_PAGESIZE=0x27 이 glibc 로 그대로 가면 엉뚱한 값 → 내장 mimalloc 초기화 실패 */
+static const int k_sc_map[][2] = {
+    {0x00, _SC_ARG_MAX}, {0x05, _SC_CHILD_MAX}, {0x06, _SC_CLK_TCK}, {0x09, _SC_LINE_MAX},
+    {0x0a, _SC_NGROUPS_MAX}, {0x0b, _SC_OPEN_MAX}, {0x19, _SC_VERSION}, {0x1b, _SC_STREAM_MAX},
+    {0x1c, _SC_TZNAME_MAX}, {0x26, _SC_IOV_MAX}, {0x27, _SC_PAGESIZE}, {0x28, _SC_PAGESIZE},
+    {0x34, _SC_RTSIG_MAX}, {0x47, _SC_GETGR_R_SIZE_MAX}, {0x48, _SC_GETPW_R_SIZE_MAX},
+    {0x49, _SC_LOGIN_NAME_MAX}, {0x4b, _SC_THREAD_KEYS_MAX}, {0x4c, _SC_THREAD_STACK_MIN},
+    {0x4e, _SC_TTY_NAME_MAX}, {0x60, _SC_NPROCESSORS_CONF}, {0x61, _SC_NPROCESSORS_ONLN},
+    {0x62, _SC_PHYS_PAGES}, {0x63, _SC_AVPHYS_PAGES}, {0x64, _SC_MONOTONIC_CLOCK},
+};
+static long b_sysconf(int name) {
+    for (size_t i = 0; i < sizeof k_sc_map / sizeof *k_sc_map; i++)
+        if (k_sc_map[i][0] == name) return sysconf(k_sc_map[i][1]);
+    fprintf(stderr, "[shim] sysconf(%#x) 미매핑 → -1\n", name);
+    errno = EINVAL;
+    return -1;
+}
 
 /* ---------- 기타 안드로이드 전용 ---------- */
 static void b_set_abort_message(const char *m) { fprintf(stderr, "[abort] %s\n", m ? m : ""); }
@@ -342,6 +362,7 @@ static shim k_shims[] = {
     {"fflush", b_fflush},
     {"fileno", b_fileno},
     {"setvbuf", b_setvbuf},
+    {"sysconf", b_sysconf},
     {"android_set_abort_message", b_set_abort_message},
     {"__android_log_buf_write", b_log_buf_write},
     /* TODO: rwlock, stat 구조체, dirent, sigaction 등 */

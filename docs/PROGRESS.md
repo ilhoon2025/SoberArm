@@ -11,3 +11,19 @@
   - 의심: mimalloc 안드로이드 빌드가 tpidr_el0 기반 TLS 슬롯(bionic 레이아웃)을 직접 읽음 → glibc TCB와 다름
     → 다음: gdb로 +0x1b7c944 추적, 필요하면 스레드마다 bionic식 TLS 슬롯 영역 제공 (tpidr_el0 재설정)
   - QEMU 특성일 수도 있으니 실기기(RP5)에서 먼저 재현 확인
+
+## 2026-12-13 (2): RP5 실기기 — 1단계 통과 ✅
+- 원인: bionic `sysconf` 상수 번호(_SC_PAGESIZE=0x27)가 glibc와 달라서 내장 mimalloc이 페이지 크기를 잘못 받음
+  → `b_sysconf` 매핑 테이블 추가 (QEMU에서 보던 abort와 같은 원인)
+- 결과: init_array 전부 실행, `JNI_OnLoad` → 0x10006 반환, exit 0
+- JNI 표면: FindClass 23, MethodID 52, RegisterNatives 0 (정적 `Java_*` 595개 내보냄)
+  - 많은 순: NativeGLInterface 83, JNILinkingProtocol 39, NativeInputInterface 38, NativeSettingsInterface 32
+- 앱 구조: **AGDK GameActivity** (`Java_com_google_androidgamesdk_GameActivity_initializeNativeCode`)
+  + MainGameActivity(nativeSetAssetPath, nativeAppBridgeSetInitParams, nativePreloadFlagOverrides ...)
+- 미해결 72개 = AAsset/AConfiguration/ALooper/ANativeWindow/AImage/AMediaCodec/EGL/GL 확장
+
+## 다음 (2단계)
+1. GameActivity 흉내: GameActivity_initializeNativeCode 인자 구성 (internalDataPath, assetManager, savedState, config)
+2. AAssetManager → $GAME/assets 디렉터리, AConfiguration → 고정값(1920x1080, ko_KR)
+3. ALooper → epoll 기반 구현
+4. ANativeWindow → Wayland/X11 창 + EGL(Freedreno) / Vulkan(Turnip)

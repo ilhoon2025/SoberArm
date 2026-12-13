@@ -230,7 +230,9 @@ so_lib *so_load(const char *name) {
         fprintf(stderr, "[loader] %s: aarch64 ELF 아님\n", path); close(fd); return NULL;
     }
     Elf64_Phdr *ph = calloc(eh.e_phnum, sizeof *ph);
-    pread(fd, ph, eh.e_phnum * sizeof *ph, eh.e_phoff);
+    if (pread(fd, ph, eh.e_phnum * sizeof *ph, eh.e_phoff) != (ssize_t)(eh.e_phnum * sizeof *ph)) {
+        fprintf(stderr, "[loader] %s: 프로그램 헤더 읽기 실패\n", path); free(ph); close(fd); return NULL;
+    }
 
     uint64_t lo = UINT64_MAX, hi = 0;
     long pg = sysconf(_SC_PAGESIZE);
@@ -260,9 +262,10 @@ so_lib *so_load(const char *name) {
     l->span = hi - lo;
 
     for (int i = 0; i < eh.e_phnum; i++) {
-        if (ph[i].p_type == PT_LOAD)
-            pread(fd, l->base + ph[i].p_vaddr, ph[i].p_filesz, ph[i].p_offset);
-        else if (ph[i].p_type == PT_DYNAMIC)
+        if (ph[i].p_type == PT_LOAD) {
+            if (pread(fd, l->base + ph[i].p_vaddr, ph[i].p_filesz, ph[i].p_offset) != (ssize_t)ph[i].p_filesz)
+                fprintf(stderr, "[loader] %s: 세그먼트 %d 읽기 불완전\n", l->name, i);
+        } else if (ph[i].p_type == PT_DYNAMIC)
             l->dyn = (Elf64_Dyn *)(l->base + ph[i].p_vaddr);
     }
     close(fd);
